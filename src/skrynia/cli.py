@@ -83,6 +83,14 @@ def cmd_gen(args):
     print(generator.password(args.length))
 
 
+def cmd_audit(args):
+    from . import audit
+    r = audit.audit_file(args.vault, find=args.find, compare=args.compare)
+    print(r.text())
+    if r.verdict == audit.FAIL:
+        sys.exit(2)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="skrynia")
     p.add_argument("--password-stdin", action="store_true", help=argparse.SUPPRESS)
@@ -107,6 +115,12 @@ def main(argv=None):
             s.add_argument("--length", type=int, default=20)
         if name == "passwd":
             s.add_argument("--new-keyfile")
+    s = sub.add_parser("audit", help="check what a .skr file shows without the keys")
+    s.add_argument("vault")
+    s.add_argument("--find", action="append", default=[], metavar="TEXT",
+                   help="text that must not appear in the file (site, login, name); repeatable")
+    s.add_argument("--compare", metavar="OTHER.skr", help="another save of the same vault")
+    s.set_defaults(f=cmd_audit)
     s = sub.add_parser("gen"); s.add_argument("--length", type=int, default=20); s.set_defaults(f=cmd_gen)
     args = p.parse_args(argv)
     try:

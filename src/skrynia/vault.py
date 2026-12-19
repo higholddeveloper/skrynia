@@ -4,9 +4,17 @@ Layout (little-endian):
   header : magic SKRN | version u16 | flags u16 | vault_id 16 | kdf_id u8 |
            m_kib u32 | t u32 | p u32 | salt 32 | aead_id u8 |
            wrapped_vmk 72 | [rec_salt 32 | wrapped_vmk_rec 72] | header_mac 32
-  manifest : u32 len | nonce|ciphertext|tag   (CBOR, encrypted with K_man)
-  records  : u32 count | repeat( u32 len | item_id 16 | collection_id 16 |
-             version u32 | wrapped_ik 72 | u32 len | nonce|ciphertext|tag )
+  body     : "SKB2" | u32 len | nonce|ciphertext|tag
+             (encrypted with K_body = HKDF(VMK, "body"), AAD = vault_id | header_mac | "body";
+              plaintext is padded to a power of two, at least 8 KiB, and holds:)
+  inner    : manifest : u32 len | nonce|ciphertext|tag   (CBOR, encrypted with K_man)
+             records  : u32 count | repeat( u32 len | item_id 16 | collection_id 16 |
+                        version u32 | wrapped_ik 72 | u32 len | nonce|ciphertext|tag )
+
+Everything after the header is one AEAD blob, so the file shows no record count, item ids,
+versions or sizes, and every save rewrites all of it with a fresh nonce. Files written before
+this change keep "inner" in the clear after the header (legacy body); they still open and are
+converted on the next save.
 
 Key tree: factors -> KEK -> VMK -> CK (collection) -> IK (item) -> item data.
 """
@@ -32,6 +40,8 @@ FLAG_RECOVERY = 2
 KDF_ARGON2ID = 1
 AEAD_XCHACHA = 1
 MIN_PAD = 256
+BODY_MAGIC = b"SKB2"
+BODY_MIN_PAD = 8192
 
 ITEM_TYPES = ("login", "card", "secret", "note")
 HIDDEN_FIELDS = {
@@ -58,9 +68,9 @@ class RollbackDetected(VaultError):
     pass
 
 
-def _pad(data: bytes) -> bytes:
+def _pad(data: bytes, min_size: int = MIN_PAD) -> bytes:
     body = struct.pack("<I", len(data)) + data
-    size = MIN_PAD
+    size = min_size
     while size < len(body):
         size *= 2
     return body + b"\x00" * (size - len(body))
@@ -189,6 +199,7 @@ class Vault:
         self._allow_weak = allow_weak
         self._header_mac = header_mac
         self.dirty = False
+        self.legacy_body = False  # True if opened from a file without the sealed body
 
     # ---------- construction ----------
     @classmethod
@@ -232,11 +243,13 @@ class Vault:
         k_hdr = C.hkdf(bytes(vmk), None, "header")
         if not C.mac_verify(k_hdr, header.raw, header.mac):
             raise CorruptVault("header was modified or damaged")
-        manifest, records = cls._read_body(data, pos, header, vmk)
+        manifest, records, legacy = cls._read_body(data, pos, header, vmk)
         if min_revision is not None and manifest["revision"] < min_revision:
             raise RollbackDetected(
                 f"file revision {manifest['revision']} is older than last seen {min_revision}")
-        return cls(path, header, vmk, manifest, records, allow_weak, header.mac)
+        v = cls(path, header, vmk, manifest, records, allow_weak, header.mac)
+        v.legacy_body = legacy
+        return v
 
     @classmethod
     def open(cls, path, password, keyfile, *, allow_weak=False, min_revision=None) -> "Vault":
@@ -263,6 +276,25 @@ class Vault:
 
     @staticmethod
     def _read_body(data, pos, header, vmk):
+        legacy = data[pos:pos + 4] != BODY_MAGIC
+        if not legacy:
+            k_body = C.hkdf(bytes(vmk), None, "body")
+            try:
+                (n,) = struct.unpack_from("<I", data, pos + 4)
+            except struct.error as e:
+                raise CorruptVault("file is truncated or malformed") from e
+            blob = data[pos + 8:pos + 8 + n]
+            if len(blob) != n:
+                raise CorruptVault("truncated body")
+            if pos + 8 + n != len(data):
+                raise CorruptVault("unexpected trailing data")
+            try:
+                data = _unpad(C.aead_decrypt(k_body, blob, header.vault_id + header.mac + b"body"))
+            except AuthError:
+                raise CorruptVault("file body was modified or damaged") from None
+            except struct.error as e:
+                raise CorruptVault("file is truncated or malformed") from e
+            pos = 0
         vid = header.vault_id
         k_man = C.hkdf(bytes(vmk), None, "manifest")
         try:
@@ -295,7 +327,7 @@ class Vault:
             raise CorruptVault("unexpected trailing data")
         if {i["id"] for i in manifest["items"]} != set(records):
             raise CorruptVault("records missing from file")
-        return manifest, records
+        return manifest, records, legacy
 
     # ---------- collections ----------
     def _ck(self, collection_id: bytes) -> bytes:
@@ -422,7 +454,12 @@ class Vault:
     # ---------- credentials ----------
     def change_credentials(self, new_password: str, new_keyfile: bytes, *,
                            params: KdfParams | None = None, new_recovery: bool | None = None) -> str | None:
-        """Re-wraps the VMK only; item data is not touched. Returns a new recovery code if enabled."""
+        """Rotates the VMK and re-wraps the collection keys; item records are not re-encrypted.
+
+        A new VMK means that someone who learned the old password+keyfile (or the old recovery
+        code) and kept an old copy of the file still cannot read files saved after this call:
+        the body, manifest and header keys all come from the VMK. Returns a new recovery code
+        if enabled."""
         if len(new_password) < 12:
             raise VaultError("master password must be at least 12 characters")
         params = params or self._header.params
@@ -437,7 +474,14 @@ class Vault:
             rec_salt = C.random_bytes(32)
             rec = (rec_salt, C.derive_kek_recovery(code, rec_salt, params))
             flags |= FLAG_RECOVERY
-        hdr, _ = build_header(flags, self._header.vault_id, params, salt, kek, self._vmk, rec)
+        vid = self._header.vault_id
+        new_vmk = bytearray(C.random_bytes(32))
+        for c in self._manifest["collections"]:
+            ck = C.unwrap_key(bytes(self._vmk), c["wrapped_ck"], vid + c["id"])
+            c["wrapped_ck"] = C.wrap_key(bytes(new_vmk), ck, vid + c["id"])
+        hdr, _ = build_header(flags, vid, params, salt, kek, new_vmk, rec)
+        C.wipe(self._vmk)
+        self._vmk = new_vmk
         self._header, _ = parse_header(hdr)
         self._header_mac = self._header.mac
         self.dirty = True
@@ -455,12 +499,15 @@ class Vault:
         hdr = self._header.raw + self._header.mac
         manifest_blob = C.aead_encrypt(k_man, _pad(cbor2.dumps(self._manifest)),
                                        self._header.vault_id + self._header.mac + b"manifest")
-        out = bytearray(hdr)
-        out += struct.pack("<I", len(manifest_blob)) + manifest_blob
-        out += struct.pack("<I", len(recs))
+        inner = bytearray(struct.pack("<I", len(manifest_blob)) + manifest_blob)
+        inner += struct.pack("<I", len(recs))
         for r in recs:
             raw = r.pack()
-            out += struct.pack("<I", len(raw)) + raw
+            inner += struct.pack("<I", len(raw)) + raw
+        k_body = C.hkdf(bytes(self._vmk), None, "body")
+        body = C.aead_encrypt(k_body, _pad(bytes(inner), BODY_MIN_PAD),
+                              self._header.vault_id + self._header.mac + b"body")
+        out = bytearray(hdr) + BODY_MAGIC + struct.pack("<I", len(body)) + body
         tmp = self.path + ".tmp"
         with open(tmp, "wb") as f:
             f.write(out)
@@ -470,6 +517,7 @@ class Vault:
             shutil.copy2(self.path, self.path + ".bak")
         os.replace(tmp, self.path)
         self.dirty = False
+        self.legacy_body = False
 
     def lock(self) -> None:
         C.wipe(self._vmk)
