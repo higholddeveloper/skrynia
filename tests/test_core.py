@@ -179,11 +179,10 @@ def test_change_credentials_does_not_touch_items(path, kf):
     v, code = make(path, kf)
     iid = v.add_item("login", "x", {"password": "p"})
     v.save()
-    before = open(path, "rb").read()
+    blob_before = v._records[iid].blob
     kf2 = keyfile.generate()
     new_code = v.change_credentials("another long password!", kf2, params=WEAK)
     v.save()
-    after = open(path, "rb").read()
     assert new_code != code
     with pytest.raises(WrongCredentials):
         reopen(path, kf)
@@ -191,7 +190,7 @@ def test_change_credentials_does_not_touch_items(path, kf):
         Vault.open_recovery(path, code, allow_weak=True)
     v2 = Vault.open(path, "another long password!", kf2, allow_weak=True)
     assert v2.get_item(iid)["fields"]["password"] == "p"
-    assert v2._records[iid].blob in after and v2._records[iid].blob in before  # same ciphertext
+    assert v2._records[iid].blob == blob_before  # item not re-encrypted, only keys above it
 
 
 def test_recovery_code(path, kf):

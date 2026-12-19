@@ -41,13 +41,38 @@ removes the paths at once. The file never holds the password or keyfile contents
 - Recovery code, credential change without re-encrypting items
 - Atomic save with .bak, password generator, service CLI
 
+## Before publishing a vault file
+The `.skr` file is designed to be safe to keep in a public place (git, cloud, forum) as long as
+the keyfile stays private. Check a file before publishing it:
+
+    skrynia audit vault.skr --find github.com --find my.login@mail.com
+
+It needs no password or keyfile and reports what an outsider sees: the header (Argon2id
+parameters, salt, wrapped key), whether the body is sealed, whether the bytes look random,
+and whether the given strings appear in the file. Exit code 2 means FAIL.
+
+- Publish only `vault.skr`, never the `.skrk` keyfile, `.bak` or `.tmp` files.
+- Files saved before the body was sealed (legacy format) show the number of entries;
+  open and save them once with the current version. Old copies in git history keep showing it.
+- The file size is padded to a power of two (8 KiB, 16 KiB, ...), so it shows only a rough
+  number of entries.
+- After changing the password/keyfile the vault master key is rotated: someone who knew the old
+  credentials cannot read files saved after the change. Copies saved before it stay readable with
+  the old credentials.
+- Without the keyfile, protection rests on the password and Argon2id; keep the keyfile secret.
+
+Automated checks: `tests/test_file_security.py` (every-byte tamper test, truncation, splicing,
+two saves differ, keyfile required, KDF bounds, fuzzing with Hypothesis;
+`SKRYNIA_FUZZ_EXAMPLES=5000 pytest -k fuzz` for a longer run).
+
 ## Known limitations (be aware)
 - Python cannot reliably wipe secrets from memory (immutable str/bytes, GC copies).
   `wipe()` is best effort; requirement SR-03 is only partly met until the core moves
   to a Rust extension or the secrets are handled in a native module.
 - No independent audit. Do not treat as audited software.
 - Argon2id parameters in a file are read before the header MAC can be checked
-  (the MAC key comes from the VMK). They are bounded (64 MiB..4 GiB) to limit abuse.
+  (the MAC key comes from the VMK). They are bounded (m 64 MiB..4 GiB, t 3..64, p 1..64)
+  and checked before Argon2id runs, so a forged header can neither weaken nor stall unlocking.
 - Rollback protection needs a "last seen revision" stored outside the vault file;
   the API supports `min_revision`, the app does not store it yet.
 

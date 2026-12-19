@@ -35,6 +35,8 @@ DEFAULT_P = 4
 MIN_M_KIB = 64 * 1024
 MIN_T = 3
 MAX_M_KIB = 4 * 1024 * 1024  # 4 GiB, DoS guard on untrusted headers
+MAX_T = 64  # DoS guard: a forged header must not make unlock run for hours
+MAX_P = 64  # DoS guard: Argon2 lanes/threads
 
 
 class AuthError(Exception):
@@ -50,6 +52,8 @@ class KdfParams:
     def check(self, allow_weak: bool = False) -> None:
         if self.m_kib > MAX_M_KIB:
             raise ValueError("Argon2id memory above 4 GiB limit")
+        if self.t > MAX_T or self.p > MAX_P:
+            raise ValueError("Argon2id time or parallelism above the allowed maximum")
         if not allow_weak and (self.m_kib < MIN_M_KIB or self.t < MIN_T):
             raise ValueError("Argon2id parameters below the allowed minimum")
         if self.p < 1 or self.t < 1 or self.m_kib < 8 * self.p:
