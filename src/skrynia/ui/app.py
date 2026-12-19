@@ -5,18 +5,19 @@ import os
 import sys
 import time
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QSpinBox, QSplitter, QToolBar, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSpinBox, QSplitter, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import config, generator, importers, keyfile, totp
 from ..crypto import KdfParams
 from ..vault import HIDDEN_FIELDS, Vault, VaultError
 from .clipboard import SecretClipboard
+from .icons import icon
 
 try:
     from zxcvbn import zxcvbn
@@ -62,8 +63,12 @@ class PasswordField(QWidget):
         super().__init__()
         self.edit = QLineEdit()
         self.edit.setEchoMode(QLineEdit.Password)
-        eye = QPushButton("👁"); eye.setCheckable(True); eye.setFixedWidth(34)
-        eye.toggled.connect(lambda on: self.edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+        eye = QPushButton(); eye.setIcon(icon("show")); eye.setCheckable(True); eye.setFixedWidth(34)
+        eye.setToolTip("Показать / скрыть пароль")
+        def toggle(on):
+            self.edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password)
+            eye.setIcon(icon("hide" if on else "show"))
+        eye.toggled.connect(toggle)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.edit); lay.addWidget(eye)
         self.meter = QLabel("") if with_strength else None
@@ -110,9 +115,9 @@ class CreateDialog(QDialog):
         self.setWindowTitle("Новое хранилище")
         self.weak = weak
         self.path = PathEdit(); self.kf = PathEdit()
-        pb = QPushButton("Обзор…"); pb.clicked.connect(self._pick_path)
-        kb = QPushButton("Создать keyfile…"); kb.clicked.connect(self._make_kf)
-        kb2 = QPushButton("Выбрать…"); kb2.clicked.connect(self._pick_kf)
+        pb = QPushButton(icon("folder"), "Обзор…"); pb.clicked.connect(self._pick_path)
+        kb = QPushButton(icon("credentials"), "Создать keyfile…"); kb.clicked.connect(self._make_kf)
+        kb2 = QPushButton(icon("folder"), "Выбрать…"); kb2.clicked.connect(self._pick_kf)
         self.pw = PasswordField(True); self.pw2 = PasswordField()
         self.rec = QCheckBox("Создать код восстановления"); self.rec.setChecked(True)
         form = QFormLayout()
@@ -171,8 +176,8 @@ class UnlockDialog(QDialog):
         self.setWindowTitle("Skrynia: разблокировка")
         self.weak = weak
         self.path = PathEdit(last_path); self.kf = PathEdit(last_kf); self.pw = PasswordField()
-        pb = QPushButton("Обзор…"); pb.clicked.connect(lambda: self._pick(self.path, "Skrynia (*.skr)"))
-        kb = QPushButton("Обзор…"); kb.clicked.connect(lambda: self._pick(self.kf, "Keyfile (*.skrk);;Все файлы (*)"))
+        pb = QPushButton(icon("folder"), "Обзор…"); pb.clicked.connect(lambda: self._pick(self.path, "Skrynia (*.skr)"))
+        kb = QPushButton(icon("folder"), "Обзор…"); kb.clicked.connect(lambda: self._pick(self.kf, "Keyfile (*.skrk);;Все файлы (*)"))
         form = QFormLayout()
         r1 = QHBoxLayout(); r1.addWidget(self.path); r1.addWidget(pb)
         r2 = QHBoxLayout(); r2.addWidget(self.kf); r2.addWidget(kb)
@@ -269,7 +274,7 @@ class ItemDialog(QDialog):
             self.widgets[key] = w
             if key == "password":
                 row = QHBoxLayout(); row.addWidget(w)
-                g = QPushButton("Сгенерировать"); g.clicked.connect(self._gen); row.addWidget(g)
+                g = QPushButton(icon("generate"), "Сгенерировать"); g.clicked.connect(self._gen); row.addWidget(g)
                 form.addRow(label, row)
             else:
                 form.addRow(label, w)
@@ -306,8 +311,9 @@ class MainWindow(QMainWindow):
         self._last = time.monotonic()
         self.setWindowTitle("Skrynia"); self.resize(900, 560)
         self.search = QLineEdit(); self.search.setPlaceholderText("Поиск…")
+        self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self.refresh)
-        self.list = QListWidget(); self.list.currentItemChanged.connect(self.show_item)
+        self.list = QListWidget(); self.list.setIconSize(QSize(18, 18)); self.list.currentItemChanged.connect(self.show_item)
         left = QWidget(); ll = QVBoxLayout(left); ll.addWidget(self.search); ll.addWidget(self.list)
         self.detail = QWidget(); self.detail_lay = QFormLayout(self.detail)
         split = QSplitter(); split.addWidget(left); split.addWidget(self.detail); split.setStretchFactor(1, 2)
@@ -319,25 +325,38 @@ class MainWindow(QMainWindow):
 
     # ----- toolbar / menu -----
     def _build_toolbar(self):
-        tb = QToolBar(); self.addToolBar(tb)
-        def act(text, fn, key=None):
-            a = QAction(text, self); a.triggered.connect(fn)
-            if key: a.setShortcut(QKeySequence(key))
+        tb = QToolBar("Действия"); tb.setObjectName("main_toolbar"); tb.setMovable(False)
+        tb.setIconSize(QSize(20, 20)); tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.addToolBar(tb); self.toolbar = tb
+        def act(name, text, fn, key=None, tip=None):
+            a = QAction(icon(name), text, self); a.triggered.connect(fn)
+            tip = tip or text.rstrip("…")
+            if key:
+                a.setShortcut(QKeySequence(key))
+                tip += f" ({QKeySequence(key).toString(QKeySequence.NativeText)})"
+            a.setToolTip(tip)
             tb.addAction(a); return a
+        # one "Add" button with a menu keeps the toolbar short enough to fit the window
+        menu = QMenu(self)
         for t in ("login", "card", "secret", "note"):
-            act("+ " + TYPE_NAMES[t], lambda _=False, t=t: self.add(t))
+            a = menu.addAction(icon(t), TYPE_NAMES[t]); a.triggered.connect(lambda _=False, t=t: self.add(t))
+        add = QToolButton(); add.setIcon(icon("add")); add.setText("Добавить"); add.setToolTip("Добавить запись")
+        add.setToolButtonStyle(Qt.ToolButtonTextBesideIcon); add.setPopupMode(QToolButton.InstantPopup)
+        add.setMenu(menu); tb.addWidget(add); self.add_menu = menu
         tb.addSeparator()
-        act("Изменить", self.edit, "Ctrl+E"); act("Удалить", self.delete, "Del")
+        act("edit", "Изменить", self.edit, "Ctrl+E"); act("delete", "Удалить", self.delete, "Del")
         tb.addSeparator()
-        act("Импорт…", self.do_import); act("Пароль и keyfile…", self.change_creds)
+        act("import", "Импорт…", self.do_import, tip="Импорт из Bitwarden JSON или CSV")
+        act("credentials", "Пароль и keyfile…", self.change_creds, tip="Сменить мастер-пароль и keyfile")
         tb.addSeparator()
-        act("Заблокировать", self.lock, "Ctrl+L")
+        act("lock", "Заблокировать", self.lock, "Ctrl+L")
 
     # ----- list / detail -----
     def refresh(self, *_):
         self.list.clear()
         for it in self.vault.list_items(self.search.text()):
             li = QListWidgetItem(f"{it['title']}  —  {it['username']}" if it["username"] else it["title"])
+            if it["type"] in TYPE_NAMES: li.setIcon(icon(it["type"]))
             li.setData(Qt.UserRole, it["id"]); self.list.addItem(li)
         if self.list.count(): self.list.setCurrentRow(0)
         else: self.show_item(None, None)
@@ -367,8 +386,8 @@ class MainWindow(QMainWindow):
         if item["fields"].get("totp_secret"):
             self.totp_secret = item["fields"]["totp_secret"]
             self.totp_label = QLabel(); self._update_totp()
-            cp = QPushButton("Копировать"); cp.clicked.connect(lambda: self.clip.copy(totp.code(self.totp_secret)))
-            row = QHBoxLayout(); row.addWidget(self.totp_label); row.addWidget(cp)
+            cp = QPushButton(icon("copy"), "Копировать"); cp.clicked.connect(lambda: self.clip.copy(totp.code(self.totp_secret)))
+            row = QHBoxLayout(); row.addWidget(self.totp_label, 1); row.addWidget(cp)
             self.detail_lay.addRow("TOTP-код", row)
         if item["notes"]:
             self.detail_lay.addRow("Заметки", QLabel(item["notes"]))
@@ -378,13 +397,14 @@ class MainWindow(QMainWindow):
         lab = QLabel("••••••••" if secret else value); lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
         row.addWidget(lab, 1)
         if secret:
-            eye = QPushButton("Показать"); eye.setCheckable(True)
+            eye = QPushButton(icon("show"), "Показать"); eye.setCheckable(True)
             def toggle(on, lab=lab, key=key, value=value, eye=eye):
                 if on and key in REPROMPT and not self._reprompt():
                     eye.setChecked(False); return
                 lab.setText(value if on else "••••••••"); eye.setText("Скрыть" if on else "Показать")
+                eye.setIcon(icon("hide" if on else "show"))
             eye.toggled.connect(toggle); row.addWidget(eye)
-        cp = QPushButton("Копировать")
+        cp = QPushButton(icon("copy"), "Копировать")
         def do_copy(_=False, key=key, value=value):
             if key in REPROMPT and not self._reprompt(): return
             self.clip.copy(value)

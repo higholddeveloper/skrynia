@@ -135,3 +135,11 @@ def test_remember_off_writes_no_paths(qapp, cfg, tmp_path):
     d = UnlockDialog(None, True, vp, kp)
     d.pw.edit.setText("long enough password"); d._open()
     assert d.vault is not None and "vault_path" not in config.load()
+
+
+def test_main_actions_have_icons(win):
+    acts = [a for a in win.toolbar.actions() if not a.isSeparator() and a.text()]
+    assert len(acts) >= 5 and all(not a.icon().isNull() for a in acts)
+    assert [a.text() for a in win.add_menu.actions()] == ["Учётная запись", "Банковская карта", "Секретный код", "Заметка"]
+    assert all(not a.icon().isNull() for a in win.add_menu.actions())
+    assert all(not win.list.item(i).icon().isNull() for i in range(win.list.count()))
